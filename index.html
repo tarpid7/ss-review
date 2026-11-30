@@ -163,6 +163,8 @@
   }
   .chip.real { color: var(--yes); background: var(--yes-bg); }
   .chip.ai { color: var(--chip-ai); background: var(--chip-ai-bg); }
+  .when .chan { font-size: 12px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent); }
+  .hint { margin: 0; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
 
   .strip {
     display: flex;
@@ -248,6 +250,7 @@
     border: 1.5px solid var(--line);
     background: transparent;
   }
+  .decide.one { grid-template-columns: 1fr; }
   .decide button[aria-pressed="true"][data-v="yes"] { background: var(--yes-bg); color: var(--yes); border-color: var(--yes); }
   .decide button[aria-pressed="true"][data-v="change"] { background: var(--change-bg); color: var(--change); border-color: var(--change); }
   .decide button[aria-pressed="true"][data-v="no"] { background: var(--no-bg); color: var(--no); border-color: var(--no); }
@@ -377,6 +380,7 @@
   var lastText = null;   // its JSON text, to spot a new build
   var lastLoad = 0;
   var posts = [];        // [{id, digest, post, node}]
+  var hands = [];        // [{id, digest, card, node}]: approved posts that are the viewer's to put up himself
   var state = get(STATE_STORE, {}) || {};
   var sent = get(SENT_STORE, null);
   var pictures = {};     // sealed file name -> promise of a blob URL
@@ -447,6 +451,11 @@
       if (s.v === "change" && note) line += ": " + note;
       out.push({ digest: p.digest, line: line, show: line });
     });
+    hands.forEach(function (h) {
+      if (!state[h.id]) return;
+      var line = h.card.n + " posted";
+      out.push({ digest: h.digest, line: line, show: line });
+    });
     return out;
   }
   function messages() {
@@ -489,7 +498,13 @@
       capNote.className = "cap-note" + (long ? " bad" : "");
       capNote.textContent = long ? "This caption is too long to send. Shorten it." : "Your wording. It is saved when you tap Send answers.";
     });
-    if (!posts.length) return;
+    hands.forEach(function (h) {
+      var on = !!state[h.id];
+      var b = h.node.querySelector(".decide button");
+      b.setAttribute("aria-pressed", String(on));
+      b.textContent = on ? "Marked as posted. Now tap Send answers." : "I posted this";
+    });
+    if (!ui.send) return;
     var text = messageText();
     ui.progress.textContent = done + " of " + posts.length + " answered";
     ui.answers.textContent = previewText() || "No answers yet.";
@@ -560,11 +575,12 @@
     try { navigator.clipboard.writeText(text != null ? text : source.textContent).then(ok, fail); } catch (e) { fail(); }
   }
 
-  function postCard(p, manyBatches) {
-    var post = p.post, total = post.slides.length;
-    var strip = el("div", { class: "strip", "aria-label": (total > 1 ? "Slides" : "Photo") + " for post " + post.n });
+  // The swipe strip of one post's slides, and the "1" of its "1 of 4" counter.
+  function slideStrip(slides, n) {
+    var total = slides.length;
+    var strip = el("div", { class: "strip", "aria-label": (total > 1 ? "Slides" : "Photo") + " for post " + n });
     if (total > 1) strip.setAttribute("tabindex", "0");
-    post.slides.forEach(function (slide) {
+    slides.forEach(function (slide) {
       var img = el("img", { width: "1080", height: "1350", alt: slide.alt || "" });
       strip.appendChild(el("figure", {}, [img]));
       picture(slide.f).then(function (url) { if (url) img.src = url; });
@@ -573,13 +589,19 @@
     strip.addEventListener("scroll", function () {
       cur.textContent = String(Math.round(strip.scrollLeft / Math.max(1, strip.clientWidth)) + 1);
     }, { passive: true });
+    return { strip: strip, cur: cur };
+  }
+
+  function postCard(p, manyBatches) {
+    var post = p.post, total = post.slides.length;
+    var made = slideStrip(post.slides, post.n), strip = made.strip, cur = made.cur;
 
     var caption = el("p", { class: "cap-text", text: post.caption });
     var copy = el("button", { class: "copy", type: "button", text: "Copy caption" });
     copy.addEventListener("click", function () { copyFrom(caption, copy, "Copy caption"); });
 
     // Edit caption swaps the text for a box. What is typed there is the caption, word for word.
-    var editor = el("textarea", { class: "cap-edit", hidden: true, maxlength: "2200", "aria-label": "Caption for post " + post.n });
+    var editor = el("textarea", { class: "cap-edit", hidden: true, maxlength: String(Math.min(post.limit || 2200, 3000)), "aria-label": "Caption for post " + post.n });
     var edit = el("button", { class: "copy", type: "button", "aria-expanded": "false", text: "Edit caption" });
     var undo = el("button", { class: "copy cap-undo", type: "button", hidden: true, text: "Undo my edit" });
     function editing(on) {
@@ -623,7 +645,11 @@
     return el("article", { class: "post" }, [
       el("div", { class: "post-head" }, [
         el("span", { class: "num", text: post.n }),
-        el("div", { class: "when" }, [el("strong", { text: post.when }), el("span", { text: kind })]),
+        el("div", { class: "when" }, [
+          post.label ? el("span", { class: "chan", text: post.label }) : null,
+          el("strong", { text: post.when }),
+          el("span", { text: kind })
+        ]),
         el("span", { class: "chip " + (post.ai ? "ai" : "real"), text: chip })
       ]),
       strip,
@@ -636,29 +662,100 @@
         ]),
         post.check ? el("div", { class: "checks" }, [el("p", { class: "label", text: "Check before it posts" }), el("p", { text: post.check })]) : null,
         post.note ? el("p", { class: "notice", text: post.note }) : null,
+        post.hand ? el("p", { class: "hint", text: "After your yes, this one comes back lower on this page for you to post on " + post.label + " yourself." }) : null,
         decide,
         note
       ])
     ]);
   }
 
+  // An approved post no script can put up: the photos, the caption to copy, and a button to say it is up.
+  function handCard(h) {
+    var card = h.card, total = card.slides.length;
+    var made = slideStrip(card.slides, card.n);
+    var caption = el("p", { class: "cap-text", text: card.caption });
+    var copy = el("button", { class: "copy", type: "button", text: "Copy caption" });
+    copy.addEventListener("click", function () { copyFrom(caption, copy, "Copy caption"); });
+    var actions = [copy];
+    if (total) {
+      // The files are made ready ahead of the tap: a share sheet only opens straight from a tap.
+      var files = null, shareLabel = total > 1 ? "Save or share photos" : "Save or share photo";
+      Promise.all(card.slides.map(function (slide, i) {
+        return picture(slide.f).then(function (url) {
+          if (!url) throw new Error("photo");
+          return fetch(url);
+        }).then(function (r) { return r.blob(); }).then(function (b) {
+          return new File([b], "post-" + card.n + "-" + (i + 1) + ".jpg", { type: "image/jpeg" });
+        });
+      })).then(function (list) { files = list; }, function () {});
+      var share = el("button", { class: "copy", type: "button", text: shareLabel });
+      share.addEventListener("click", function () {
+        function hold() {
+          share.textContent = "Press and hold each photo to save it";
+          setTimeout(function () { share.textContent = shareLabel; }, 4000);
+        }
+        try {
+          if (!files || !navigator.canShare || !navigator.canShare({ files: files })) { hold(); return; }
+          navigator.share({ files: files }).catch(function (e) { if (!e || e.name !== "AbortError") hold(); });
+        } catch (e) { hold(); }
+      });
+      actions.push(share);
+    }
+    var mark = el("button", { type: "button", "data-v": "yes", "aria-pressed": "false", text: "I posted this" });
+    mark.addEventListener("click", function () {
+      if (state[h.id]) delete state[h.id]; else state[h.id] = { rev: card.rev, v: "posted" };
+      put(STATE_STORE, state);
+      refresh();
+    });
+    return el("article", { class: "post" }, [
+      el("div", { class: "post-head" }, [
+        el("span", { class: "num", text: card.n }),
+        el("div", { class: "when" }, [
+          el("span", { class: "chan", text: card.label }),
+          el("strong", { text: card.when }),
+          el("span", { text: card.kind })
+        ]),
+        el("span", { class: "chip real", text: "Approved" })
+      ]),
+      total ? made.strip : null,
+      total > 1 ? el("p", { class: "count" }, [made.cur, document.createTextNode(" of " + total + ", swipe for more")]) : null,
+      el("div", { class: "body" }, [
+        el("p", { class: "hint", text: card.how }),
+        el("div", { class: "cap-block" }, [
+          el("p", { class: "label", text: "Caption" }), caption,
+          el("div", { class: "cap-actions" }, actions)
+        ]),
+        el("div", { class: "decide one", role: "group", "aria-label": "Posted or not, post " + card.n }, [mark])
+      ])
+    ]);
+  }
+
   function render() {
     posts = [];
+    hands = [];
     data.digests.forEach(function (d) {
       d.posts.forEach(function (post) { posts.push({ id: d.date + "/" + post.n, digest: d.date, sent: d.label, post: post }); });
+    });
+    (data.by_hand || []).forEach(function (card) {
+      hands.push({ id: "hand/" + card.digest + "/" + card.n, digest: card.digest, card: card });
     });
     // Drop saved taps for posts that are gone or that changed on the shop computer since the tap.
     var live = {};
     posts.forEach(function (p) { live[p.id] = p.post.rev; });
+    hands.forEach(function (h) { live[h.id] = h.card.rev; });
     Object.keys(state).forEach(function (id) { if (live[id] !== state[id].rev) delete state[id]; });
     put(STATE_STORE, state);
 
-    var count = posts.length;
-    var title = count === 0 ? "Nothing is waiting on you" : count === 1 ? "One post waiting for your yes" : count + " posts waiting for your yes";
+    var count = posts.length, mine = hands.length;
+    var title = count === 1 ? "One post waiting for your yes" : count ? count + " posts waiting for your yes"
+      : mine === 1 ? "One post for you to put up" : mine ? mine + " posts for you to put up" : "Nothing is waiting on you";
     var lede = el("p", { class: "lede" });
     if (count) {
       lede.appendChild(el("strong", { text: data.posting ? "None of these has been posted." : "Nothing has been posted." }));
-      lede.appendChild(document.createTextNode(" Tap yes, change or no on each one, then tap Send answers at the bottom. Tap Edit caption to fix the wording yourself."));
+      lede.appendChild(document.createTextNode(" Tap yes, change or no on each one, then tap Send answers at the bottom. Tap Edit caption to fix the wording yourself."
+        + (mine ? " Approved posts that are yours to put up are lower on this page." : "")));
+    } else if (mine) {
+      lede.textContent = "Every draft has an answer. The posts below are approved and are yours to put up. Tap I posted this once each one is up.";
     } else {
       lede.textContent = "Every post has an answer. The next batch arrives Monday morning with a push.";
     }
@@ -677,7 +774,23 @@
       kids.push(p.node);
     });
 
-    if (count) {
+    if (mine) {
+      kids.push(el("p", { class: "week", text: "Post these yourself" }));
+      hands.forEach(function (h) {
+        h.node = handCard(h);
+        kids.push(h.node);
+      });
+    }
+
+    if (count || mine) {
+      var how = count
+        ? "Send answers goes straight to the shop computer. Yes approves the post. Change comes back to you as a new draft. No sets it aside. A caption you edit is saved the way you wrote it."
+        : "Send answers goes straight to the shop computer.";
+      if (mine) how += " I posted this moves a post you put up yourself off this page.";
+      if (count && !data.posting) how += " Nothing posts by itself yet.";
+      var yours = [];
+      posts.forEach(function (p) { if (p.post.hand && yours.indexOf(p.post.label) < 0) yours.push(p.post.label); });
+      if (yours.length) how += " " + yours.join(" and ") + " posts you approve come back on this page for you to post yourself.";
       ui.answers = el("pre", { id: "answers" });
       ui.send = el("button", { class: "primary", type: "button", text: "Send answers" });
       ui.send.addEventListener("click", send);
@@ -687,7 +800,7 @@
       copyAll.addEventListener("click", function () { copyFrom(ui.answers, copyAll, "Copy answers instead", messageText()); });
       kids.push(el("section", { class: "panel" }, [
         el("h2", { text: "Your answers" }),
-        el("p", { text: "Send answers goes straight to the shop computer. Yes approves the post. Change comes back to you as a new draft. No sets it aside. A caption you edit is saved the way you wrote it." + (data.posting ? "" : " Nothing goes on Instagram yet.") }),
+        el("p", { text: how }),
         ui.answers,
         ui.send,
         ui.status,
@@ -701,7 +814,7 @@
     if (data.approved.length) {
       var list = el("ol", { class: "list" });
       data.approved.forEach(function (a) {
-        list.appendChild(el("li", {}, [document.createTextNode(a.title + " "), el("span", { text: a.when })]));
+        list.appendChild(el("li", {}, [document.createTextNode(a.title + " "), el("span", { text: (a.label ? a.label + ", " : "") + a.when })]));
       });
       kids.push(el("section", { class: "panel" }, [
         el("h2", { text: "Approved" }),
@@ -709,14 +822,20 @@
         list
       ]));
     }
-    if (data.results && data.results.length) {
-      var res = el("ul", { class: "list" });
-      data.results.concat(data.learned || []).forEach(function (r) { res.appendChild(el("li", { text: r })); });
-      kids.push(el("section", { class: "panel" }, [
+    var sections = (data.sections || []).slice();
+    if (sections.length && data.learned && data.learned.length) sections.push({ label: "What changes because of it", lines: data.learned });
+    if (sections.length) {
+      var parts = [
         el("h2", { text: "How the posts did" }),
-        el("p", { text: "Read from Instagram" + (data.results_read ? " on " + data.results_read : "") + ". Updated every Monday." }),
-        res
-      ]));
+        el("p", { text: "Read from each channel" + (data.results_read ? " on " + data.results_read : "") + ". Updated every Monday." })
+      ];
+      sections.forEach(function (sec) {
+        var rows = el("ul", { class: "list" });
+        sec.lines.forEach(function (r) { rows.appendChild(el("li", { text: r })); });
+        if (sec.label) parts.push(el("p", { class: "label", text: sec.label }));
+        parts.push(rows);
+      });
+      kids.push(el("section", { class: "panel" }, parts));
     }
     if (data.needs.length) {
       var needs = el("ol", { class: "list" });
